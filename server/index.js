@@ -1,10 +1,29 @@
 import "dotenv/config";
 import express from "express";
+import Anthropic from "@anthropic-ai/sdk";
 import { registerF2fRoutes } from "./f2f.js";
 
 const PORT = process.env.PORT || 8787;
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const MODEL = "claude-sonnet-5";
+
+// File type from the first bytes of the base64 data; null if Claude can't read it.
+function sniffType(base64) {
+  const b = Buffer.from(base64.slice(0, 24), "base64");
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return "image/png";
+  if (b.toString("ascii", 0, 3) === "GIF") return "image/gif";
+  if (b.toString("ascii", 0, 4) === "RIFF" && b.toString("ascii", 8, 12) === "WEBP") return "image/webp";
+  if (b.toString("ascii", 0, 4) === "%PDF") return "application/pdf";
+  return null;
+}
+
+// One SDK client: retries rate-limit/overload errors twice, gives up after 3 minutes.
+let client = null;
+function getClient() {
+  if (!client) client = new Anthropic({ apiKey: ANTHROPIC_API_KEY, timeout: 180_000, maxRetries: 2 });
+  return client;
+}
 
 const DOC_TYPES = ["pan", "aadhaar", "bank_statement", "salary", "itr", "sale_agreement", "sale_deed", "property_tax_receipt", "property_other", "address_proof", "photo", "other"];
 
@@ -111,6 +130,8 @@ const ALLOW_ANY = ALLOWED_ORIGINS.length === 0 || ALLOWED_ORIGINS.includes("*");
 const warnedOrigins = new Set();
 
 const app = express();
+// Render (and most hosts) sit behind one proxy: trust it so req.ip is the caller's IP.
+app.set("trust proxy", 1);
 // CORS headers go on before body parsing, so even a rejected upload (too large,
 // malformed JSON) reaches the browser as a readable error, not "Failed to fetch".
 app.use((req, res, next) => {
@@ -132,10 +153,29 @@ app.use((req, res, next) => {
   }
   next();
 });
-app.use(express.json({ limit: "40mb" }));
+// Basic abuse guard: each /api call spends Claude credits on this server's key.
+// Per-IP, in memory (resets on restart). Tune with RATE_LIMIT_PER_10MIN.
+const RATE_LIMIT = Math.max(1, Number(process.env.RATE_LIMIT_PER_10MIN) || 60);
+const RATE_WINDOW_MS = 10 * 60 * 1000;
+const hits = new Map();
+setInterval(() => { const now = Date.now(); for (const [ip, h] of hits) if (now - h.start > RATE_WINDOW_MS) hits.delete(ip); }, RATE_WINDOW_MS).unref();
+app.use("/api", (req, res, next) => {
+  const now = Date.now();
+  const h = hits.get(req.ip);
+  if (!h || now - h.start > RATE_WINDOW_MS) { hits.set(req.ip, { start: now, count: 1 }); next(); return; }
+  if (++h.count > RATE_LIMIT) {
+    res.status(429).json({ error: "Too many requests from this device. Wait a few minutes and try again." });
+    return;
+  }
+  next();
+});
+
+// The Claude API accepts requests up to 32 MB; the uploads are already base64,
+// so cap the body just below that and say so clearly instead of a vague API error.
+app.use(express.json({ limit: "30mb" }));
 app.use((err, req, res, next) => {
   if (err?.type === "entity.too.large") {
-    res.status(413).json({ error: "Upload too large (max 40 MB per request). Upload fewer or smaller files at a time." });
+    res.status(413).json({ error: "Upload too large (max 30 MB per request). Upload fewer or smaller files at a time." });
     return;
   }
   if (err?.type === "entity.parse.failed") {
@@ -151,7 +191,7 @@ app.get("/", (req, res) => {
 
 app.post("/api/ocr", async (req, res) => {
   if (!ANTHROPIC_API_KEY) {
-    res.status(500).json({ error: "ANTHROPIC_API_KEY is not set. Add it to finflo-project/.env and restart the server." });
+    res.status(500).json({ error: "ANTHROPIC_API_KEY is not set. Add it to .env (locally) or the Render environment, then restart." });
     return;
   }
   const documents = Array.isArray(req.body?.documents) ? req.body.documents : [];
@@ -160,50 +200,76 @@ app.post("/api/ocr", async (req, res) => {
     return;
   }
 
-  const content = documents.flatMap((doc) => [
+  // Trust the file's bytes, not its declared type: phones send empty or wrong
+  // types, and one unreadable file (HEIC, Word…) would fail the whole batch.
+  const readable = [];
+  const skipped = [];
+  for (const doc of documents) {
+    const kind = typeof doc?.base64 === "string" && doc.base64.length > 0 ? sniffType(doc.base64) : null;
+    if (kind) readable.push({ ...doc, kind });
+    else skipped.push({ name: String(doc?.name || "file"), docType: "other", unreadable: true });
+  }
+  if (readable.length === 0) {
+    res.status(415).json({ error: "These files can't be read. Upload a JPG, PNG or PDF." });
+    return;
+  }
+
+  const content = readable.flatMap((doc) => [
     { type: "text", text: `Document: ${doc.name}` },
-    doc.mediaType === "application/pdf"
+    doc.kind === "application/pdf"
       ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: doc.base64 } }
-      : { type: "image", source: { type: "base64", media_type: doc.mediaType || "image/jpeg", data: doc.base64 } },
+      : { type: "image", source: { type: "base64", media_type: doc.kind, data: doc.base64 } },
   ]);
 
   try {
-    const response = await fetch("https://api.anthropic.com/v1/messages", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": ANTHROPIC_API_KEY,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify({
-        model: MODEL,
-        max_tokens: 2048,
-        system: buildSystemPrompt(),
-        messages: [{ role: "user", content }],
-        tools: [EXTRACT_TOOL],
-        tool_choice: { type: "tool", name: "extract_documents" },
-      }),
+    const response = await getClient().messages.create({
+      model: MODEL,
+      // Room for many documents' worth of fields; a cut-off tool call would lose them all.
+      max_tokens: 8192,
+      system: buildSystemPrompt(),
+      messages: [{ role: "user", content }],
+      tools: [EXTRACT_TOOL],
+      tool_choice: { type: "tool", name: "extract_documents" },
     });
 
-    if (!response.ok) {
-      const errBody = await response.json().catch(() => ({}));
-      res.status(response.status).json({ error: errBody?.error?.message || `Claude API error (${response.status})` });
+    if (response.stop_reason === "refusal") {
+      res.status(422).json({ error: "The model declined to read these documents." });
       return;
     }
-
-    const data = await response.json();
-    const toolUse = data.content?.find((block) => block.type === "tool_use");
+    if (response.stop_reason === "max_tokens") {
+      res.status(502).json({ error: "Too many documents to read at once. Upload fewer files at a time." });
+      return;
+    }
+    const toolUse = response.content.find((block) => block.type === "tool_use");
     if (!toolUse) {
       res.status(502).json({ error: "Claude did not return structured extraction output." });
       return;
     }
-    res.json(toolUse.input);
+    const result = toolUse.input || {};
+    if (skipped.length) result.documents = [...(Array.isArray(result.documents) ? result.documents : []), ...skipped];
+    res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message || "OCR request failed." });
+    if (err instanceof Anthropic.RateLimitError) {
+      res.status(429).json({ error: "Rate limited by Claude API — retry shortly." });
+    } else if (err instanceof Anthropic.APIConnectionError) {
+      res.status(504).json({ error: "Couldn't reach the Claude API. Try again." });
+    } else if (err instanceof Anthropic.APIError) {
+      res.status(err.status || 502).json({ error: err.error?.error?.message || err.message || "Claude API error." });
+    } else {
+      res.status(500).json({ error: err?.message || "OCR request failed." });
+    }
   }
 });
 
 registerF2fRoutes(app, { apiKey: ANTHROPIC_API_KEY });
+
+app.use((req, res) => res.status(404).json({ error: "Not found." }));
+// Last-resort handler: always answer with JSON (and the CORS headers set above).
+app.use((err, req, res, next) => {
+  console.error(err);
+  if (res.headersSent) { next(err); return; }
+  res.status(500).json({ error: "Server error." });
+});
 
 // Locally, bind to loopback only — keeps the key-holding endpoint unreachable
 // from other devices on the same network (e.g. shared Wi-Fi). On Render (and

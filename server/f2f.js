@@ -63,7 +63,7 @@ Record your answer by calling the record_f2f_fields tool exactly once.`;
 
 let client = null;
 function getClient(apiKey) {
-  if (!client) client = new Anthropic({ apiKey });
+  if (!client) client = new Anthropic({ apiKey, timeout: 300_000, maxRetries: 2 });
   return client;
 }
 
@@ -112,6 +112,10 @@ export function registerF2fRoutes(app, { apiKey }) {
         res.status(422).json({ error: "The model declined to process this transcript." });
         return;
       }
+      if (response.stop_reason === "max_tokens") {
+        res.status(502).json({ error: "The discussion was too long to auto-fill in one go. Fill the remaining fields by hand." });
+        return;
+      }
       const toolUse = response.content.find(block => block.type === "tool_use" && block.name === "record_f2f_fields");
       if (!toolUse) {
         res.status(502).json({ error: "Claude did not return structured F2F output." });
@@ -134,6 +138,8 @@ export function registerF2fRoutes(app, { apiKey }) {
     } catch (err) {
       if (err instanceof Anthropic.RateLimitError) {
         res.status(429).json({ error: "Rate limited by Claude API — retry shortly." });
+      } else if (err instanceof Anthropic.APIConnectionError) {
+        res.status(504).json({ error: "Couldn't reach the Claude API. Try again." });
       } else if (err instanceof Anthropic.APIError) {
         res.status(err.status || 502).json({ error: err.message || "Claude API error." });
       } else {

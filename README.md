@@ -14,11 +14,12 @@ npm start              # listens on http://127.0.0.1:8787
 
 1. Push this folder to its own GitHub repo (or a subfolder Render can target).
 2. Create a new **Web Service** on [render.com](https://render.com), connect the repo.
-3. Build command: `npm install` · Start command: `npm start`.
+3. Build command: `npm ci --omit=dev` · Start command: `npm start`.
 4. Environment variables:
    - `ANTHROPIC_API_KEY` — required, your Claude API key.
    - `ALLOWED_ORIGIN` — set to your deployed frontend's origin (e.g. `https://your-app.netlify.app`) to lock down CORS. Defaults to `*` (any origin) if unset.
    - `PORT` — Render sets this automatically; no action needed.
+   - `RATE_LIMIT_PER_10MIN` — optional, default `60`. Max `/api` calls per device (IP) per 10 minutes, so a leaked URL can't burn through your Claude credits. Raise it if many officers share one office IP.
 5. Once deployed, copy the service URL (e.g. `https://finflo-backend.onrender.com`) into the frontend's `public/config.js` — no frontend rebuild needed.
 
 Render (and most other hosts) need the server to bind to all interfaces, which happens automatically when `RENDER` is present in the environment (Render sets this itself). Locally, it binds to loopback only (`127.0.0.1`) so the key-holding endpoint isn't reachable from other devices on the same network.
